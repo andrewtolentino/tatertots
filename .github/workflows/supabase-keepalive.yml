@@ -1,0 +1,121 @@
+# Supabase's free plan pauses a project after roughly 7 days without database
+# activity. This runs one real query a day so the clock never gets there.
+#
+# It deliberately queries through PostgREST rather than pinging a health
+# endpoint: Supabase counts *database* activity, and a reachable host proves
+# nothing about the database behind it. A paused project still answers on the
+# hostname — with a 521 — which is exactly the case this job has to catch.
+name: Supabase keep-alive
+
+on:
+  schedule:
+    # 11:17 UTC daily — 03:17 America/Los_Angeles, off-peak, and deliberately
+    # not on the hour. GitHub's scheduler queues heavily at round times, so
+    # jobs on :00 are the ones that get delayed or dropped under load.
+    - cron: "17 11 * * *"
+  workflow_dispatch:
+
+# Nothing is checked out and nothing is written back, so the job needs no
+# access to the repository at all.
+permissions: {}
+
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
+
+env:
+  # Smallest table with a `for select using (true)` policy, so a publishable
+  # (or legacy anon) key can read it without any policy being loosened.
+  # See supabase/migrations/0001_init.sql.
+  KEEPALIVE_TABLE: places
+
+jobs:
+  ping:
+    name: Query the database
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Select one row
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          # Supabase's current key format. Both resolve to the `anon` Postgres
+          # role when no user is signed in, so RLS behaves identically.
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          # Accepted as a fallback so this keeps working either side of the
+          # legacy-key retirement, without needing a same-day secret swap.
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+
+          api_key="${SUPABASE_PUBLISHABLE_KEY:-${SUPABASE_ANON_KEY:-}}"
+
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "$api_key" ]; then
+            echo "::error::Set the SUPABASE_URL secret, plus either SUPABASE_PUBLISHABLE_KEY (preferred) or SUPABASE_ANON_KEY."
+            exit 1
+          fi
+
+          body="$(mktemp)"
+          trap 'rm -f "$body"' EXIT
+
+          # Only the apikey header is sent. Supabase's docs are explicit that
+          # publishable keys go on `apikey` and NOT on `Authorization: Bearer`,
+          # because they are not JWTs and anything verifying one as a JWT fails.
+          # Authorization is the slot for a signed-in user's token; there is no
+          # user here. Verified: apikey alone returns 200, and omitting it 401s.
+          #
+          # Credentials are piped to curl as a config on stdin rather than
+          # passed as arguments, so they never appear in a process listing.
+          # Nothing below ever echoes a header or the request itself.
+          set +e
+          status="$(
+            printf '%s\n' \
+              "url = \"${SUPABASE_URL}/rest/v1/${KEEPALIVE_TABLE}?select=id&limit=1\"" \
+              "header = \"apikey: ${api_key}\"" \
+              "header = \"Accept: application/json\"" \
+            | curl --config - \
+                --silent --show-error \
+                --max-time 30 \
+                --retry 3 --retry-delay 10 --retry-all-errors \
+                --output "$body" \
+                --write-out '%{http_code}'
+          )"
+          rc=$?
+          set -e
+
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::curl could not complete the request (exit code $rc) after retries."
+            exit 1
+          fi
+
+          echo "HTTP $status"
+
+          case "$status" in
+            2??) ;;
+            401)
+              echo "::error::HTTP 401 — the key was rejected."
+              echo "Check the secret holds a current publishable key (sb_publishable_...) copied whole, not truncated."
+              exit 1
+              ;;
+            *)
+              echo "::error::Keep-alive query failed with HTTP $status."
+              echo "A sustained 5xx — 521 in particular — almost always means the project is paused."
+              echo "Restore it at https://supabase.com/dashboard, then re-run this workflow."
+              echo "--- first 300 bytes of response ---"
+              head -c 300 "$body" || true
+              echo
+              exit 1
+              ;;
+          esac
+
+          # A 2xx alone is not proof the database answered: a proxy or an
+          # interstitial can return 200 with HTML. PostgREST returns a JSON
+          # array for this query, so anything else means the query did not run.
+          if ! jq -e 'type == "array"' "$body" >/dev/null 2>&1; then
+            echo "::error::HTTP $status, but the body was not a JSON array, so PostgREST did not serve this query."
+            echo "--- first 300 bytes of response ---"
+            head -c 300 "$body" || true
+            echo
+            exit 1
+          fi
+
+          echo "Read $(jq 'length' "$body") row(s) from ${KEEPALIVE_TABLE}. Database is awake."
